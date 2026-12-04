@@ -12,6 +12,7 @@ import tempfile
 import uuid
 from bisect import bisect_left
 from dataclasses import asdict, replace
+from itertools import groupby
 from pathlib import Path
 from typing import Awaitable, Callable, Iterable, Mapping, Sequence
 
@@ -38,12 +39,13 @@ from .media import (
 )
 from .memory import MemoryDestinationConflict, MemoryFileSnapshot, MemoryStore
 from .models import (
+    PREVIEW_CUE_PREFIX,
     AgentTraceEvent,
     Cue,
     JobEvent,
     JobStatus,
     TranscriptEvent,
-    is_preview_cue_id,
+    Word,
 )
 from .process import CommandRunner, ProcessError
 from .progress import ProgressPlan, StageTimeEstimator, make_progress_plan
@@ -130,18 +132,30 @@ class WordTimelineView:
     preview cues through the word→owner map — leave individually.
     """
 
-    def __init__(self, stable: Sequence[Cue], preview: Sequence[Cue]) -> None:
-        covered: set[int] = set()
+    @classmethod
+    def from_database(cls, db: JobDatabase) -> WordTimelineView:
+        previews = db.list_preview_cues()
+        return cls(
+            db.list_cues(stable_only=True), previews,
+            db.list_transcript_words() if previews else (),
+        )
+
+    def __init__(
+        self, stable: Sequence[Cue], preview: Sequence[Cue], words: Sequence[Word]
+    ) -> None:
+        self._words = {word.ordinal: word for word in words}
+        covered: dict[str | None, set[int]] = {}
         for cue in stable:
-            covered.update(self._word_span(cue))
+            covered.setdefault(cue.speaker, set()).update(self._word_span(cue))
         live_preview = [
-            cue for cue in preview if covered.isdisjoint(self._word_span(cue))
+            piece for cue in preview
+            for piece in self._uncovered_preview(cue, covered.get(cue.speaker, set()))
         ]
         self._cues = sorted([*stable, *live_preview], key=_cue_time_key)
         self._keys = [_cue_time_key(cue) for cue in self._cues]
         self._by_id = {cue.id: cue for cue in self._cues}
         self._preview_owner = {
-            ordinal: cue.id
+            (cue.speaker, ordinal): cue.id
             for cue in live_preview
             for ordinal in self._word_span(cue)
         }
@@ -153,17 +167,49 @@ class WordTimelineView:
             return range(0)
         return range(int(word_range[0]), int(word_range[1]) + 1)
 
+    def _uncovered_preview(self, cue: Cue, covered: set[int]) -> list[Cue]:
+        span = self._word_span(cue)
+        if covered.isdisjoint(span):
+            return [cue]
+        words = (
+            self._words[index] for index in span
+            if index in self._words and self._words[index].speaker == cue.speaker
+        )
+        pieces = []
+        for claimed, run in groupby(words, key=lambda word: word.ordinal in covered):
+            if claimed:
+                continue
+            remaining = list(run)
+            first, last = remaining[0], remaining[-1]
+            pieces.append(replace(
+                cue, id=f"{PREVIEW_CUE_PREFIX}w{first.ordinal}-{last.ordinal}",
+                source="".join(word.text for word in remaining).strip(),
+                start=first.start, end=max(word.end for word in remaining),
+                metadata={**cue.metadata, "word_range": [first.ordinal, last.ordinal]},
+            ))
+        return pieces
+
     def apply(self, added: Sequence[Cue], removed_ids: Sequence[str] = ()) -> None:
         """Fold one agent batch in: new cues arrive, superseded rows leave."""
         for cue_id in removed_ids:
             self._remove(cue_id)
+        claimed: dict[str, set[int]] = {}
         for cue in added:
             for ordinal in self._word_span(cue):
-                owner = self._preview_owner.pop(ordinal, None)
+                owner = self._preview_owner.get((cue.speaker, ordinal))
                 if owner is not None:
-                    self._remove(owner)
+                    claimed.setdefault(owner, set()).add(ordinal)
             self._remove(cue.id)
             self._insert(cue)
+        for owner, ordinals in claimed.items():
+            preview = self._by_id[owner]
+            self._remove(owner)
+            for ordinal in self._word_span(preview):
+                del self._preview_owner[preview.speaker, ordinal]
+            for piece in self._uncovered_preview(preview, ordinals):
+                self._insert(piece)
+                for ordinal in self._word_span(piece):
+                    self._preview_owner[piece.speaker, ordinal] = piece.id
 
     def _insert(self, cue: Cue) -> None:
         key = _cue_time_key(cue)
@@ -1036,7 +1082,7 @@ class YakiFlowJob:
             if timeline_state != last_timeline_state:
                 last_timeline_state = timeline_state
                 if self._word_mode:
-                    self.db.delete_cues([cue.id for cue in self.db.list_cues() if is_preview_cue_id(cue.id)])
+                    self.db.delete_cues([cue.id for cue in self.db.list_preview_cues()])
                     self.db.upsert_cues(transcriber.chunk_cues, stable=False)
                     self._word_timeline = None
                     timeline = self._word_view().cues()
@@ -1098,7 +1144,7 @@ class YakiFlowJob:
                 # Shutdown can return final results before reporting a service
                 # error. Keep those results available to the resumed dialog.
                 if self._word_mode:
-                    self.db.delete_cues([cue.id for cue in self.db.list_cues() if is_preview_cue_id(cue.id)])
+                    self.db.delete_cues([cue.id for cue in self.db.list_preview_cues()])
                     self.db.upsert_cues(transcriber.chunk_cues, stable=False)
                     self._word_timeline = None
                     view = self._word_view().cues()
@@ -1279,10 +1325,7 @@ class YakiFlowJob:
         installed) so the next reader reseeds.
         """
         if self._word_timeline is None:
-            self._word_timeline = WordTimelineView(
-                self.db.list_cues(stable_only=True),
-                [cue for cue in self.db.list_cues() if is_preview_cue_id(cue.id)],
-            )
+            self._word_timeline = WordTimelineView.from_database(self.db)
         return self._word_timeline
 
     async def _emit_word_timeline(

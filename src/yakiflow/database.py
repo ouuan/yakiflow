@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Sequence
 
-from .models import Cue, JobStatus, Word, utc_now
+from .models import PREVIEW_CUE_PREFIX, Cue, JobStatus, Word, utc_now
 
 
 SCHEMA = """
@@ -252,6 +252,13 @@ class JobDatabase:
     def list_cues(self, *, stable_only: bool = False) -> list[Cue]:
         where = " WHERE stable=1" if stable_only else ""
         rows = self.connection.execute(f"SELECT * FROM cues{where} ORDER BY ordinal").fetchall()
+        return [self._cue(row) for row in rows]
+
+    def list_preview_cues(self) -> list[Cue]:
+        rows = self.connection.execute(
+            "SELECT * FROM cues WHERE stable=0 AND id GLOB ? ORDER BY ordinal",
+            (f"{PREVIEW_CUE_PREFIX}*",),
+        )
         return [self._cue(row) for row in rows]
 
     def cues_by_id(

@@ -493,36 +493,35 @@ def test_timeline_replaced_event_reloads_and_renumbers_rows(tmp_path) -> None:
     asyncio.run(exercise())
 
 
-def test_resumed_app_sorts_mid_draft_word_rows_by_time(tmp_path) -> None:
-    class FakeJob:
-        def __init__(self) -> None:
-            self.db = JobDatabase(tmp_path / "job.sqlite3")
-            # Batches land in completion order, not time order.
-            self.db.upsert_cues([
-                Cue("w40-59", 8.0, 11.0, "tail", "尾"),
-                Cue("w0-19", 0.0, 3.0, "head", "头"),
-            ])
-            self.memory_store = MemoryStore(tmp_path / "memory.md")
-            self.settings = None
-            self.backend = None
-            self.listener = None
-            self.diarization_enabled = False
-            self.work_dir = tmp_path
-
-        async def run(self):
-            return []
-
-        def finish_review(self) -> None:
-            pass
+def test_resumed_app_restores_pending_word_previews_before_next_batch(tmp_path, monkeypatch) -> None:
+    work_dir = tmp_path / "work"
+    job = YakiFlowJob("movie.mp4", make_settings(
+        transcription={"backend": "elevenlabs"}, work_dir=work_dir,
+        agent={"backend": "codex"}, memory=tmp_path / "memory.md",
+    ), backend=object())
+    job.db.upsert_cues([
+        Cue("preview-1", 0, 3, "original head", metadata={"word_range": [0, 19]}),
+        Cue("preview-2", 3, 8, "pending", metadata={"word_range": [20, 39]}),
+        Cue("retired", 4, 5, "obsolete"),
+    ], stable=False)
+    job.db.upsert_cues([
+        Cue("w40-59", 8, 11, "tail", "尾", metadata={"word_range": [40, 59]}),
+        Cue("1", 0, 3, "head", "头", metadata={"word_range": [0, 19]}),
+    ])
+    job.close()
 
     async def exercise() -> None:
-        job = FakeJob()
+        job = YakiFlowJob.from_workdir(work_dir, backend=object())
+        monkeypatch.setattr(job, "run", asyncio.Event().wait)
         app = YakiFlowApp(job)
         async with app.run_test(size=(80, 30)) as pilot:
             await pilot.pause()
             table = app.query_one("#recent", SubtitleTable)
-            assert list(table.rows) == ["w0-19", "w40-59"]
-        job.db.close()
+            assert list(table.rows) == ["1", "preview-2", "w40-59"]
+            assert table.get_cell("preview-2", "source").plain.rstrip() == "pending"
+            assert app.processed_ids == {"1", "w40-59"}
+            assert app.whisper_cues == 3
+        job.close()
 
     asyncio.run(exercise())
 

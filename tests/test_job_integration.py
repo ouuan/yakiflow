@@ -13,7 +13,7 @@ from yakiflow.alignment import AlignmentResult
 from yakiflow.job import YakiFlowJob
 from yakiflow.media import MediaArtifact, MediaSource
 from yakiflow.memory import MemoryDestinationConflict
-from yakiflow.models import AgentTraceEvent, Cue, JobEvent, TranscriptEvent
+from yakiflow.models import AgentTraceEvent, Cue, JobEvent, TranscriptEvent, Word
 from yakiflow.process import ProcessResult
 from yakiflow.subtitles import (
     ASS_HEADER,
@@ -1936,7 +1936,8 @@ def test_word_timeline_view_maintains_time_order_incrementally() -> None:
         Cue("preview-2", 4.0, 7.0, "two", metadata={"word_range": [6, 11]}),
         Cue("preview-3", 8.0, 11.0, "three", metadata={"word_range": [12, 17]}),
     ]
-    view = WordTimelineView([], preview)
+    words = [Word(index, index / 2, (index + 1) / 2, "word ") for index in range(18)]
+    view = WordTimelineView([], preview, words)
     assert [cue.id for cue in view.cues()] == ["preview-1", "preview-2", "preview-3"]
 
     # A middle batch lands first: it retires exactly the preview rows whose
@@ -1961,8 +1962,38 @@ def test_word_timeline_view_maintains_time_order_incrementally() -> None:
     assert [cue.id for cue in view.cues()] == ["w0-5", "w6-11", "w12-17"]
 
     # Seeding treats already-covered preview rows as retired.
-    seeded = WordTimelineView(view.cues(), preview)
+    seeded = WordTimelineView(view.cues(), preview, words)
     assert [cue.id for cue in seeded.cues()] == ["w0-5", "w6-11", "w12-17"]
+
+
+def test_partial_word_preview_is_identical_live_and_restored() -> None:
+    from yakiflow.job import WordTimelineView
+    from yakiflow.word_processing import cues_from_words
+
+    words = [
+        Word(0, 0.0, 0.2, "one ", "A"),
+        Word(1, 0.2, 0.4, "two ", "A"),
+        Word(2, 0.3, 0.5, "aside", "B"),
+        Word(3, 0.4, 0.6, "three ", "A"),
+        Word(4, 0.6, 0.8, "four", "A"),
+    ]
+    previews = cues_from_words(words, max_cue_seconds=8, max_cue_chars=84)
+    middle = Cue("w1-3", 0.2, 0.6, "two three", "二三", speaker="A",
+                 metadata={"word_range": [1, 3]})
+    live = WordTimelineView([], previews, words)
+    live.apply([middle])
+    restored = WordTimelineView([middle], previews, words)
+    assert live.cues() == restored.cues()
+    assert [(cue.start, cue.end, cue.source) for cue in live.cues()] == [
+        (0.0, 0.2, "one"), (0.2, 0.6, "two three"),
+        (0.3, 0.5, "aside"), (0.6, 0.8, "four"),
+    ]
+
+    first = Cue("1", 0, 0.2, "one", "一", speaker="A", metadata={"word_range": [0, 0]})
+    live.apply([first])
+    restored.apply([first])
+    assert live.cues() == restored.cues() == WordTimelineView([first, middle], previews, words).cues()
+    assert len(live.cues()) == 4
 
 
 def test_word_mode_job_builds_the_timeline_from_agent_segmentation(

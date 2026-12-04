@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from .alignment import AlignmentModelFailureDecision
-from .job import StreamExit, YakiFlowJob
+from .job import StreamExit, WordTimelineView, YakiFlowJob
 from .media_player import open_media
 from .models import (
     AgentTraceEvent,
@@ -800,12 +800,7 @@ class YakiFlowApp(App[None]):
 
     def _replace_subtitles(self, cues: list[Cue] | None) -> None:
         if cues is None:
-            # The database orders by insertion ordinal, which mid-draft on a
-            # resumed word-mode job is batch-completion order, not time order.
-            cues = sorted(
-                self.job.db.list_cues(stable_only=True),
-                key=lambda cue: (cue.start, cue.end, cue.speaker or ""),
-            )
+            cues = WordTimelineView.from_database(self.job.db).cues()
         self.query_one("#recent", SubtitleTable).replace_subtitles(cues)
         self.whisper_cues = len(cues)
         self.processed_ids = {cue.id for cue in cues if cue.translated}
