@@ -228,8 +228,17 @@ class WordTimelineView:
         del self._keys[index]
         del self._cues[index]
 
-    def cues(self) -> list[Cue]:
-        return list(self._cues)
+    def cues(self, retry_previews: Sequence[Cue] = ()) -> list[Cue]:
+        if not retry_previews:
+            return list(self._cues)
+        covered: dict[str | None, set[int]] = {}
+        for cue in retry_previews:
+            covered.setdefault(cue.speaker, set()).update(self._word_span(cue))
+        visible = list(retry_previews)
+        for cue in self._cues:
+            for piece in self._uncovered_preview(cue, covered.get(cue.speaker, set())):
+                visible.append(piece if piece is cue else replace(piece, translated=None))
+        return sorted(visible, key=_cue_time_key)
 
 
 class YakiFlowJob:
@@ -675,10 +684,10 @@ class YakiFlowJob:
         if event.kind == "lifecycle":
             await self.emit("agent", self._agent_status())
 
-    def _translation_pipeline(self) -> TranslationPipeline:
+    def _translation_pipeline(self, partial_path: Path | None = None) -> TranslationPipeline:
         # Only a review-only job has no backend, and it never drafts.
         assert self.backend is not None
-        return TranslationPipeline(
+        pipeline = TranslationPipeline(
             self.settings,
             self.backend,
             self.db,
@@ -686,6 +695,26 @@ class YakiFlowJob:
             on_warning=lambda message: self.emit("warning", message),
             on_agent_event=self.agent_event,
         )
+        if self.settings.stream and partial_path is not None:
+            pipeline.on_preview_change = lambda: self._refresh_stream_draft(pipeline, partial_path)
+        return pipeline
+
+    async def _refresh_stream_draft(self, pipeline: TranslationPipeline, path: Path) -> None:
+        previews = [cue for batch in pipeline.retry_previews.values() for cue in batch]
+        if self._word_mode:
+            timeline = self._word_view().cues(previews)
+        else:
+            by_id = {cue.id: cue for cue in previews}
+            timeline = self.db.list_cues(stable_only=True)
+            for index, cue in enumerate(timeline):
+                preview = by_id.get(cue.id)
+                if (preview and not cue.translated
+                        and (cue.start, cue.end) == (preview.start, preview.end)):
+                    timeline[index] = replace(
+                        cue, source=preview.source, translated=preview.translated,
+                    )
+        await self._write_partial(path, timeline)
+        await self.emit("timeline-replaced", "live timeline updated", cues=timeline)
 
     def _configure_progress(self) -> None:
         from .config import default_model_path
@@ -1029,8 +1058,8 @@ class YakiFlowJob:
         )
         transcriber.on_warning = media_warning
         await transcriber.start_chunks()
-        pipeline = self._translation_pipeline()
         partial_path = self._live_partial_path(source)
+        pipeline = self._translation_pipeline(partial_path)
         completed_chunks = 0
         last_timeline_state: list[tuple[str, float, float, str]] | None = None
         last_progress_key = -1
@@ -1045,7 +1074,7 @@ class YakiFlowJob:
             try:
                 updated = await pipeline.translate_draft(
                     batch,
-                    lambda all_cues: self._write_partial(partial_path, all_cues),
+                    lambda _: self._refresh_stream_draft(pipeline, partial_path),
                     preceding_context=preceding_context,
                     following_context=following_context,
                 )
@@ -1065,8 +1094,7 @@ class YakiFlowJob:
         async def live_word_batch(added: Sequence[Cue], removed_ids: Sequence[str]) -> None:
             view = self._word_view()
             view.apply(added, removed_ids)
-            await self._write_partial(partial_path, view.cues())
-            await self._emit_word_timeline(view.cues())
+            await self._refresh_stream_draft(pipeline, partial_path)
 
         async def chunk(excerpt: Path, start: float) -> None:
             nonlocal completed_chunks, last_timeline_state, last_progress_key
@@ -1085,15 +1113,14 @@ class YakiFlowJob:
                     self.db.delete_cues([cue.id for cue in self.db.list_preview_cues()])
                     self.db.upsert_cues(transcriber.chunk_cues, stable=False)
                     self._word_timeline = None
-                    timeline = self._word_view().cues()
                     translation_tasks[:] = [task for task in translation_tasks if not task.done()]
                     translation_tasks.extend(pipeline.dispatch_ready_word_batches(live_word_batch))
                 else:
                     self.db.replace_transcript(transcriber.chunk_cues)
-                    timeline = self.db.list_cues(stable_only=True)
-                await self._write_partial(partial_path, timeline)
-                if not self._word_mode:
-                    await self.emit("timeline-replaced", "live timeline updated", cues=timeline)
+                if self._word_mode and not pipeline.retry_previews:
+                    await self._write_partial(partial_path, self._word_view().cues())
+                else:
+                    await self._refresh_stream_draft(pipeline, partial_path)
                 # An Agent round trip runs an order of magnitude longer than
                 # the transcriber call above. Awaiting it here would leave the
                 # transcriber idle until it returned, so let the next chunk
@@ -1105,7 +1132,7 @@ class YakiFlowJob:
                     task for task in translation_tasks if not task.done()
                 ]
                 for batch, context, following in ([] if self._word_mode else self._missing_translation_batches(
-                    timeline, excluded_ids=scheduled_translation_ids
+                    self.db.list_cues(stable_only=True), excluded_ids=scheduled_translation_ids
                 )):
                     scheduled_translation_ids.update(cue.id for cue in batch)
                     translation_tasks.append(
@@ -1113,7 +1140,8 @@ class YakiFlowJob:
                     )
                 await self.emit("stream", f"updated {partial_path}")
             for cue in new_cues:
-                await self.emit("transcript", "live subtitle", cue=cue)
+                if cue.metadata.get("transient") or not pipeline.retry_previews:
+                    await self.emit("transcript", "live subtitle", cue=cue)
             completed_chunks += 1
             progress_key = int(start) // 15
             if progress_key != last_progress_key:
@@ -1416,12 +1444,15 @@ class YakiFlowJob:
         await self._begin_stage(
             "translate", "segmenting and translating the word transcript"
         )
-        pipeline = self._translation_pipeline()
         partial_path = self._draft_partial_path(artifact)
+        pipeline = self._translation_pipeline(partial_path)
 
         async def on_batch(added: Sequence[Cue], removed_ids: Sequence[str]) -> None:
             view = self._word_view()
             view.apply(added, removed_ids)
+            if self.settings.stream:
+                await self._refresh_stream_draft(pipeline, partial_path)
+                return
             cues = view.cues()
             await self._write_partial(partial_path, cues)
             await self._emit_word_timeline(cues)
@@ -1463,7 +1494,6 @@ class YakiFlowJob:
             "transcribe" if self._combined_translation_progress else "translate"
         )
         await self._begin_stage(progress_stage, "translating draft subtitles")
-        pipeline = self._translation_pipeline()
         timeline = self.db.list_cues(stable_only=True)
         batches = self._missing_translation_batches(timeline)
         if self._combined_translation_progress:
@@ -1472,7 +1502,14 @@ class YakiFlowJob:
             )
         if batches:
             partial_path = self._draft_partial_path(artifact)
+            pipeline = self._translation_pipeline(partial_path)
             completed_batches = 0
+
+            async def publish_batch(cues: list[Cue]) -> None:
+                if self.settings.stream:
+                    await self._refresh_stream_draft(pipeline, partial_path)
+                else:
+                    await self._write_partial(partial_path, cues)
 
             async def translation_progress(_completed: int, _total: int) -> None:
                 nonlocal completed_batches
@@ -1496,7 +1533,7 @@ class YakiFlowJob:
             await asyncio.gather(*(
                 pipeline.translate_draft(
                     batch,
-                    lambda all_cues: self._write_partial(partial_path, all_cues),
+                    publish_batch,
                     translation_progress,
                     preceding_context=context,
                     following_context=following,

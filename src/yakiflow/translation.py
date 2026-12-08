@@ -9,10 +9,11 @@ import re
 import uuid
 from abc import ABC, abstractmethod
 from bisect import bisect_left, bisect_right
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, replace
 from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Iterable, Sequence
 
 from .config import Settings
 from .database import JobDatabase
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 ProgressCallback = Callable[[int, int], Awaitable[None]]
 # One landed word batch as a delta: the cues it added, the IDs it replaced.
 WordBatchCallback = Callable[[list[Cue], list[str]], Awaitable[None]]
+PreviewCallback = Callable[[list[Cue]], Awaitable[None]]
 WarningCallback = Callable[[str], Awaitable[None]]
 AgentTraceCallback = Callable[[AgentTraceEvent], Awaitable[None] | None]
 _AGENT_OUTPUT_DETAIL_LIMIT = 100_000
@@ -1042,6 +1044,12 @@ class WordSettlement:
         return renames
 
 
+class _InvalidWordResponse(ValueError):
+    def __init__(self, message: str, cues: list[Cue]):
+        super().__init__(message)
+        self.cues = cues
+
+
 class TranslationPipeline:
     def __init__(
         self,
@@ -1058,10 +1066,34 @@ class TranslationPipeline:
         self.memory = memory
         self.on_warning = on_warning
         self.on_agent_event = on_agent_event
+        self.on_preview_change: Callable[[], Awaitable[None]] | None = None
+        self.retry_previews: dict[object, list[Cue]] = {}
         self._write_lock = asyncio.Lock()
         self._agent_semaphore = asyncio.Semaphore(settings.agent.draft.workers)
         self._dispatched_word_ranges: set[tuple[int, int]] = set()
         self._settlement: WordSettlement | None = None
+
+    @asynccontextmanager
+    async def _agent_batch(self) -> AsyncIterator[PreviewCallback | None]:
+        async with self._agent_semaphore:
+            refresh = self.on_preview_change
+            if not self.settings.stream or refresh is None:
+                yield None
+                return
+            key = object()
+
+            async def show_first(cues: list[Cue]) -> None:
+                if cues and key not in self.retry_previews:
+                    self.retry_previews[key] = cues
+                    await refresh()
+
+            succeeded = False
+            try:
+                yield show_first
+                succeeded = True
+            finally:
+                if self.retry_previews.pop(key, None) and not succeeded:
+                    await refresh()
 
     @property
     def diarization_enabled(self) -> bool:
@@ -1318,7 +1350,7 @@ class TranslationPipeline:
                 *cues[batch_end:batch_end + following_size],
                 *following_context,
             ][:following_size]
-            async with self._agent_semaphore:
+            async with self._agent_batch() as show_preview:
                 result = await self._run_draft_batch(
                     batch,
                     context,
@@ -1326,6 +1358,7 @@ class TranslationPipeline:
                     self.settings.agent.draft.model or "",
                     self.settings.agent.draft.effort or "low",
                     translate_only=translate_only,
+                    show_preview=show_preview,
                 )
             async with self._write_lock:
                 # An authoritative transcript can retire cues while this batch
@@ -1379,6 +1412,7 @@ class TranslationPipeline:
         effort: str,
         *,
         translate_only: bool = False,
+        show_preview: PreviewCallback | None = None,
     ) -> TranslationBatchResult:
         operation_id = uuid.uuid4().hex
         system = self._draft_system(translate_only=translate_only)
@@ -1416,6 +1450,7 @@ class TranslationPipeline:
                     event_id=event.event_id, detail=event.detail,
                 )
 
+            result = None
             try:
                 timeout = self.settings.agent.draft.timeout_seconds
                 async with asyncio.timeout(timeout):
@@ -1499,6 +1534,12 @@ class TranslationPipeline:
                     if error is exc:
                         raise
                     raise error from exc
+                if show_preview and result is not None:
+                    usable = [cue for cue in batch if cue.id in result.cues
+                              and result.cues[cue.id].translated.strip()]
+                    await show_preview(self._apply(
+                        usable, result, {}, allow_source_edits=not translate_only,
+                    ))
                 await self._emit_agent(
                     operation_id, "lifecycle",
                     f"Retrying attempt {attempt + 1}/{attempts}",
@@ -1662,8 +1703,8 @@ class TranslationPipeline:
         all_words: Sequence[Word],
         on_batch: WordBatchCallback | None,
     ) -> None:
-        async with self._agent_semaphore:
-            cues = await self._run_word_batch(list(batch.words), all_words)
+        async with self._agent_batch() as show_preview:
+            cues = await self._run_word_batch(list(batch.words), all_words, show_preview)
         async with self._write_lock:
             added, removed = self._apply_word_delta(
                 cues, (), all_words, stream_complete=False
@@ -1710,8 +1751,8 @@ class TranslationPipeline:
 
         async def run(batch: WordBatch) -> None:
             nonlocal completed
-            async with self._agent_semaphore:
-                cues = await self._run_word_batch(list(batch.words), words)
+            async with self._agent_batch() as show_preview:
+                cues = await self._run_word_batch(list(batch.words), words, show_preview)
             async with self._write_lock:
                 added, removed = self._apply_word_delta(
                     cues, (), words, stream_complete=True
@@ -1809,8 +1850,8 @@ class TranslationPipeline:
                 and low <= int(cue.metadata["word_range"][0])
                 and int(cue.metadata["word_range"][1]) <= high
             })
-            async with self._agent_semaphore:
-                new_cues = await self._run_word_batch(span, words)
+            async with self._agent_batch() as show_preview:
+                new_cues = await self._run_word_batch(span, words, show_preview)
             async with self._write_lock:
                 settlement.resolve_junction(boundary)
                 added, removed = self._apply_word_delta(
@@ -2055,13 +2096,15 @@ class TranslationPipeline:
                 f"no cue covers any words of speaker {speaker!r}"
             )
         if errors or (overruns and not accept_overruns):
-            raise ValueError("; ".join(
-                errors + [f"{overrun}; split the cue" for overrun in overruns]
-            ))
+            raise _InvalidWordResponse(
+                "; ".join(errors + [f"{overrun}; split the cue" for overrun in overruns]),
+                [cue for cue in cues if cue.source and cue.translated],
+            )
         return cues, overruns
 
     async def _run_word_batch(
-        self, batch_words: list[Word], all_words: Sequence[Word]
+        self, batch_words: list[Word], all_words: Sequence[Word],
+        show_preview: PreviewCallback | None = None,
     ) -> list[Cue]:
         draft = self.settings.agent.draft
         first = batch_words[0].ordinal
@@ -2139,11 +2182,9 @@ class TranslationPipeline:
                     max_attempts=attempts,
                     detail=_structured_output_detail(raw),
                 )
-                # A cue the agent still could not fit into the subtitle
-                # limits on the last attempt is kept rather than failing the
-                # whole batch with every valid cue in it.
                 cues, overruns = self._cues_from_word_response(
-                    raw, batch_words, accept_overruns=attempt == attempts
+                    raw, batch_words,
+                    accept_overruns=self.settings.stream or attempt == attempts,
                 )
             except asyncio.CancelledError:
                 self.db.finish_batch(batch_id, error="cancelled")
@@ -2183,6 +2224,8 @@ class TranslationPipeline:
                     # wrong. ``raw`` stays None when the response never parsed.
                     errors = [str(exc)]
                     previous = raw
+                if show_preview and isinstance(exc, _InvalidWordResponse):
+                    await show_preview(exc.cues)
                 await self._emit_agent(
                     operation_id, "lifecycle",
                     f"Retrying attempt {attempt + 1}/{attempts}",
@@ -2200,9 +2243,9 @@ class TranslationPipeline:
                 continue
             self.db.finish_batch(batch_id, raw)
             if overruns:
+                when = " during streaming" if self.settings.stream else " on its last attempt"
                 warning = (
-                    "Agent word batch kept over-limit cues on its last "
-                    f"attempt: {'; '.join(overruns)}"
+                    f"Agent word batch kept over-limit cues{when}: {'; '.join(overruns)}"
                 )
                 await self._emit_agent(
                     operation_id, "warning", warning,

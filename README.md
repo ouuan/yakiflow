@@ -311,6 +311,8 @@ automatically. In the TUI, press `s` to stop capture and finalize what has been
 received; press Ctrl-C
 once in a non-TUI run. While the stream is still running, press `o` to open
 the recording so far with the current live subtitles in the media player.
+If a translation batch needs a retry, the subtitle table and live subtitle
+file show the usable cues from the first response until the retry finishes.
 
 To make mpv pick up live subtitle updates automatically, copy
 `contrib/mpv/sub-autoreload.lua` from this repository into mpv's scripts directory (usually
@@ -572,8 +574,9 @@ recognize speakers. With `split`, speaker labels may differ between chunks.
 | `subtitles.max-cue-chars` | `84` | Character limit per segmented cue; integer of at least 8. In word-based segmentation, applies per language, with CJK and other wide characters counting as two. |
 
 For word-based segmentation, either duration or character limit may be exceeded
-when the other measure stays below half its limit. If a cue still exceeds the
-limits on the Agent's last attempt, YakiFlow keeps it and shows a warning.
+when the other measure stays below half its limit. In stream mode, YakiFlow
+keeps over-limit cues immediately and shows a warning. In batch mode, it asks
+the Agent to split them and keeps them with a warning on the last attempt.
 
 #### Agents
 

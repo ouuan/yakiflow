@@ -1,5 +1,6 @@
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -240,6 +241,29 @@ def test_over_limit_cues_are_retried_then_kept_with_a_warning(
     assert [trace.message for trace in traces if trace.kind == "warning"] == [
         warnings[1]
     ]
+    db.close()
+
+
+@pytest.mark.parametrize("bad_first_responses", [0, 1])
+def test_stream_retries_missing_words_but_accepts_over_limit_cues(
+    tmp_path: Path, bad_first_responses: int,
+) -> None:
+    db = JobDatabase(tmp_path / "job.sqlite3")
+    _store_words(db, [_word(0, 0.0, 0.4, "a ", "1"), _word(1, 9.5, 10.0, "b", "1")])
+    backend = OverlongBackend(bad_first_responses)
+    traces = []
+    pipeline = TranslationPipeline(
+        replace(_settings(max_attempts=3), stream=True), backend, db, "",
+        on_agent_event=traces.append,
+    )
+
+    final = asyncio.run(pipeline.segment_and_translate())
+
+    assert len(backend.prompts) == bad_first_responses + 1
+    assert [cue.translated for cue in final] == ["长" * 50]
+    warning, = [trace.message for trace in traces if trace.kind == "warning"]
+    assert "spans 10.00s" in warning
+    assert "translation weighs 100 characters" in warning
     db.close()
 
 
