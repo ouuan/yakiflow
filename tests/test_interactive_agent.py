@@ -181,6 +181,8 @@ def test_interactive_prompt_states_the_ass_format_contract(
     assert "Name field is the diarized speaker label" in normalized
     assert "leave it unchanged unless the user asks" in normalized
     assert "written as `\\N` in the Text field" in normalized
+    assert "Reserve ASCII `{...}` in Text for ASS override tags" in normalized
+    assert "never use ASCII curly braces for literal text" in normalized
     assert (
         "translation first and source second, separated by `\\N`" in normalized
     ) is (output_mode in {"bilingual", "all"})
@@ -387,6 +389,8 @@ def test_review_only_prompt_preserves_foreign_ass_and_names_the_media(
         "tags, and the Layer, Style, Margin, and Effect fields as they are"
     ) in normalized
     assert "Name field is the speaker label" in normalized
+    assert "Reserve ASCII `{...}` in Text for ASS override tags" in normalized
+    assert "never use ASCII curly braces for literal text" in normalized
     # Nothing here was published, transcribed, or diarized by YakiFlow.
     for absent in (
         "batch pipeline", "draft snapshot", "regenerated wholesale",

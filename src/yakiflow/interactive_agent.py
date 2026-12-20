@@ -327,7 +327,11 @@ Review and editing scope for the configured final output:
 Subtitle file format:
 The staged files are ASS (Advanced SubStation Alpha) documents. Your editing
 surface is the `Dialogue:` lines in the `[Events]` section{header_rule}
-Line breaks inside a subtitle are written as `\\N` in the Text field.{bilingual_layout}
+Line breaks inside a subtitle are written as `\\N` in the Text field. Reserve
+ASCII `{{...}}` in Text for ASS override tags (such as `{{\\i1}}` or
+`{{\\3c&H222222&}}...{{\\r}}`); never use ASCII curly braces for literal text,
+because ASS players hide non-tag `{{...}}` blocks (use fullwidth `｛｝` or other
+punctuation instead).{bilingual_layout}
 Cues of two different named speakers may legitimately overlap in time — that
 is simultaneous speech, not an error — so never merge, delete, or retime cues
 just to remove such an overlap.{artifact_invariant}

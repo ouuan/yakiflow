@@ -20,6 +20,7 @@ from yakiflow.subtitles import (
     DEFAULT_PLAY_RES,
     AssEvent,
     ass_header,
+    parse_ass,
     render_ass,
     render_events,
 )
@@ -1153,6 +1154,35 @@ def test_finalize_tolerates_artifact_drift_the_pipeline_itself_produced(
     published = job.finalize_artifacts()
 
     assert published == [tmp_path / "out" / name for name in names]
+    job.close()
+
+
+def test_finalize_preserves_ass_override_tags_while_sanitizing_literal_braces(
+    tmp_path: Path,
+) -> None:
+    cues = [Cue("1", 0, 1, "one", "T:one"), Cue("2", 1, 2, "two", "T:two")]
+    job = _review_job(tmp_path, cues)
+    staged = job.work_dir / "movie.en-zh-cn.ass"
+    # Out-of-order events force canonicalized_ass to rewrite the file.
+    staged.write_text(
+        f"{render_ass([], 'bilingual')}"
+        "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,"
+        r"「{\3c&H222222&}T:two{\r}」\N「{\3c&H222222&}two{\r}」" + "\n"
+        "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,"
+        r"T:one {literal}\None" + "\n",
+        encoding="utf-8",
+    )
+    job.outputs = [staged]
+
+    published = job.finalize_artifacts()
+
+    text = published[0].read_text(encoding="utf-8")
+    events, problems = parse_ass(text)
+    assert problems == []
+    assert [event.text_lines for event in events] == [
+        ("T:one ｛literal｝", "one"),
+        (r"「{\3c&H222222&}T:two{\r}」", r"「{\3c&H222222&}two{\r}」"),
+    ]
     job.close()
 
 

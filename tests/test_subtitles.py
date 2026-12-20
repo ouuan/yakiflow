@@ -20,6 +20,7 @@ from yakiflow.subtitles import (
     publish_outputs,
     render_ass,
     render_events,
+    sanitize_text_line,
     subtitle_layout,
     timestamp,
 )
@@ -93,6 +94,38 @@ def test_render_sanitizes_braces_and_folds_newlines() -> None:
     assert "｛override｝" in text
     events, _problems = parse_ass(text)
     assert events[0].text_lines == ("第一", "第二", "brace ｛override｝ here", "second")
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (r"「{\3c&H222222&}弹幕内容{\r}」", r"「{\3c&H222222&}弹幕内容{\r}」"),
+        (r"{\i1}你好{\i0}", r"{\i1}你好{\i0}"),
+        (r"{\an8\b1\fs40\3c&H222222&}标题", r"{\an8\b1\fs40\3c&H222222&}标题"),
+        (r"{\pos(640,80)}车站", r"{\pos(640,80)}车站"),
+        (r"{\t(0,500,\clip(0,0,100,100)\alpha&HFF&)}淡出", r"{\t(0,500,\clip(0,0,100,100)\alpha&HFF&)}淡出"),
+        (r"{\fnNoto Sans CJK SC\fs48}字体{\rDefault}", r"{\fnNoto Sans CJK SC\fs48}字体{\rDefault}"),
+        # Mix valid ASS override tags with non-tag and unmatched braces.
+        (r"{\3c&H222222&}集合 {1, 2}{\r}", r"{\3c&H222222&}集合 ｛1, 2｝{\r}"),
+        (r"a { b {\i1}hi{\i0} } c", r"a ｛ b {\i1}hi{\i0} ｝ c"),
+        # Non-tag brace forms are still sanitized.
+        (r"{}", r"｛｝"),
+        (r"{\}", r"｛\｝"),
+        (r"{\foo}", r"｛\foo｝"),
+        (r"{\n}", r"｛\n｝"),
+    ],
+)
+def test_render_preserves_ass_override_tags_and_sanitizes_other_braces(
+    raw: str, expected: str
+) -> None:
+    assert sanitize_text_line(raw) == expected
+    cue = Cue("1", 0.0, 2.0, raw)
+    rendered = render_ass([cue], "source")
+    assert rendered.endswith(f",,{expected}\n")
+    if r"\n" not in raw:
+        events, problems = parse_ass(rendered)
+        assert problems == []
+        assert events[0].text_lines == (expected,)
 
 
 def test_render_sanitizes_commas_in_speaker_names() -> None:
@@ -312,9 +345,17 @@ def test_canonical_play_res_accepts_only_what_yakiflow_writes() -> None:
     written = render_ass(cues, "bilingual", (1080, 1920))
 
     assert canonical_play_res(written) == (1080, 1920)
-    # Canonicalizing either of these would discard the user's styling.
+    # Override tags survive canonicalization, so a YakiFlow file using them is
+    # still recognized as canonical.
+    assert canonical_play_res(written.replace(",嗨", r",{\i1}嗨")) == (1080, 1920)
+    assert canonical_play_res(
+        written.replace(",嗨", r",「{\3c&H222222&}嗨{\r}」")
+    ) == (1080, 1920)
+    # Canonicalizing any of these would discard the user's styles or fields.
     assert canonical_play_res(written.replace("sans-serif", "Noto Sans CJK SC")) is None
-    assert canonical_play_res(written.replace(",嗨", r",{\i1}嗨")) is None
+    assert canonical_play_res(written.replace(",Default,", ",Sign,")) is None
+    assert canonical_play_res(written.replace("Dialogue: 0,", "Dialogue: 1,")) is None
+    assert canonical_play_res(written.replace(",嗨", ",{note}嗨")) is None
     assert canonical_play_res(ass_header((1080, 1920))) is None
     without_resolution = "".join(
         line for line in written.splitlines(keepends=True)

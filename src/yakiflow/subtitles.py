@@ -45,6 +45,21 @@ _TIMESTAMP_RE = re.compile(r"^\s*(\d+):(\d{1,2}):(\d{1,2})[.,](\d{1,3})\s*$")
 _SECTION_RE = re.compile(r"^\[(?P<name>[^\]]+)\]\s*$")
 # ASS soft (\n) and hard (\N) line breaks both separate display lines here.
 _LINE_BREAK_RE = re.compile(r"\\[nN]")
+# One ASS override tag inside `{...}` (ASS v4.00+ / libass).
+_ASS_OVERRIDE_TAG = (
+    r"\\(?:"
+    # Parenthesized tags, allowing one level of nested parens (e.g. \t(\clip(...))).
+    r"(?:fade|fad|iclip|clip|move|org|pos|t)\((?:[^(){}]|\([^(){}]*\))*\)"
+    # Color and alpha tags: \c, \1c-\4c, \alpha, \1a-\4a.
+    r"|(?:alpha|[1-4][ca]|c)(?:&[Hh][0-9A-Fa-f]+&?)?"
+    # Font name and style reset run to the next tag or closing brace.
+    r"|(?:fn|r)[^\\{}]*"
+    # Numeric / flag tags (longest first where names share a prefix).
+    r"|(?:xbord|ybord|xshad|yshad|blur|bord|shad|fscx|fscy|frx|fry|frz|fax|fay|fsp|pbo"
+    r"|an|be|fe|fr|fs|kf|ko|kt|[abikKpqsu])(?:[+-]?(?:\d+(?:\.\d+)?|\.\d+))?"
+    r")"
+)
+_ASS_OVERRIDE_BLOCK_RE = re.compile(rf"\{{(?:{_ASS_OVERRIDE_TAG})+\}}")
 
 ASS_STYLE_NAME = "Default"
 
@@ -146,13 +161,26 @@ class SubtitleProblem:
     message: str
 
 
+def _escape_braces(text: str) -> str:
+    return text.replace("{", "｛").replace("}", "｝")
+
+
 def sanitize_text_line(line: str) -> str:
     """Make one display line safe inside a Dialogue Text field.
 
-    Braces delimit ASS override blocks — libass hides their content — so they
-    are replaced with their fullwidth lookalikes instead of disappearing.
+    Valid ASS override tag blocks such as ``{\\3c&H222222&}`` and ``{\\r}`` are
+    preserved verbatim. Any other braces — literal ``{...}`` or unmatched
+    braces, which libass would hide as override/comment blocks — are replaced
+    with their fullwidth lookalikes instead of disappearing.
     """
-    return line.replace("{", "｛").replace("}", "｝")
+    parts: list[str] = []
+    position = 0
+    for match in _ASS_OVERRIDE_BLOCK_RE.finditer(line):
+        parts.append(_escape_braces(line[position:match.start()]))
+        parts.append(match.group(0))
+        position = match.end()
+    parts.append(_escape_braces(line[position:]))
+    return "".join(parts)
 
 
 def sanitize_name(name: str) -> str:
@@ -386,8 +414,8 @@ def canonical_play_res(text: str) -> tuple[int, int] | None:
     """Return the resolution of a file already in YakiFlow's canonical form.
 
     Only such a file may be canonicalized again after a review: rewriting the
-    header and fields of any other ASS file would discard its styles and
-    override tags.
+    header and fields of any other ASS file would discard its styles, comments,
+    or custom Dialogue fields such as Layer, Style, Margins, or Effect.
     """
     section = ""
     play_res: dict[str, int] = {}
